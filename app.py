@@ -14,21 +14,9 @@ except ImportError:
 
 st.set_page_config(page_title="My Pick Live", page_icon="⚽", layout="centered")
 
-# 모바일 최적화 CSS
 st.markdown("""
 <style>
 .block-container { padding-top: 1.2rem; padding-bottom: 3rem; max-width: 600px; }
-.slip-header {
-    background-color: #21262d;
-    border-radius: 10px;
-    padding: 10px 14px;
-    margin-top: 16px;
-    margin-bottom: 8px;
-    border: 1px solid #30363d;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-}
 .pick-card {
     border-radius: 12px;
     padding: 12px 14px;
@@ -76,7 +64,7 @@ LEAGUE_ENDPOINTS = {
 def normalize_name(name: str) -> str:
     return re.sub(r"[^a-z0-9가-힣]", "", str(name).lower())
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=120)
 def fetch_espn_scoreboard(league_code: str, date_str: str):
     if league_code not in LEAGUE_ENDPOINTS:
         return []
@@ -84,14 +72,14 @@ def fetch_espn_scoreboard(league_code: str, date_str: str):
     results = []
     try:
         base_dt = datetime.strptime(date_str, "%Y-%m-%d")
-        dates_to_check = [(base_dt + timedelta(days=d)).strftime("%Y%m%d") for d in (-1, 0, 1)]
+        dates_to_check = [(base_dt + timedelta(days=d)).strftime("%Y%m%d") for d in (0, -1)]
     except Exception:
         dates_to_check = [datetime.now().strftime("%Y%m%d")]
 
     for d_str in dates_to_check:
         url = f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard?dates={d_str}"
         try:
-            res = requests.get(url, timeout=5)
+            res = requests.get(url, timeout=2)
             if res.status_code != 200:
                 continue
             data = res.json()
@@ -217,13 +205,11 @@ def extract_picks_from_image(image_file, api_key: str):
     response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=[prompt, img])
     return response.text
 
-# 세션 상태 초기화 (여러 조합 리스트로 관리)
 if "slips" not in st.session_state:
     st.session_state.slips = []
 
 st.title("⚽ My Pick Live")
 
-# 새 조합 추가 영역
 with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", expanded=len(st.session_state.slips) == 0):
     c_name, c_bet = st.columns([2, 1])
     default_name = f"조합 #{len(st.session_state.slips) + 1}"
@@ -238,125 +224,4 @@ with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", ex
             st.warning("사진 인식을 쓰려면 Streamlit 설정(Secrets)에 GEMINI_API_KEY를 등록해 주세요.")
         img_file = st.file_uploader("프로토 용지 또는 배팅 캡처 선택", type=["jpg", "jpeg", "png"])
         if img_file is not None and st.button("🔍 사진 읽어서 조합 추가", use_container_width=True, type="primary"):
-            if not HAS_GENAI:
-                st.error("google-genai 패키지가 설치되지 않았습니다. requirements.txt를 확인해 주세요.")
-            elif not api_key:
-                st.error("GEMINI_API_KEY가 설정되지 않았습니다.")
-            else:
-                with st.spinner("사진에서 경기 정보를 읽는 중..."):
-                    try:
-                        extracted_text = extract_picks_from_image(img_file, api_key)
-                        df_img = parse_text_picks(extracted_text)
-                        if not df_img.empty:
-                            st.session_state.slips.append({
-                                "id": datetime.now().strftime("%H%M%S%f"),
-                                "name": slip_name or default_name,
-                                "bet": bet_amount,
-                                "df": df_img,
-                            })
-                            st.success(f"{len(df_img)}경기 인식 완료!")
-                            st.rerun()
-                        else:
-                            st.error("경기를 인식하지 못했습니다. 사진이 선명한지 확인해 주세요.")
-                            st.code(extracted_text)
-                    except Exception as e:
-                        st.error(f"인식 중 오류 발생: {e}")
-
-    with tab2:
-        raw_input = st.text_area(
-            "제미나이 [복사용 픽]을 붙여넣으세요",
-            height=130,
-            placeholder="2026-12-11 | UEL | 리가FC | 아탈란타 | 핸디캡 | 원정승 | 1.0 | 2.23 | Riga | Atalanta",
-        )
-        if st.button("✅ 텍스트 조합 추가", use_container_width=True, type="primary"):
-            df_new = parse_text_picks(raw_input)
-            if not df_new.empty:
-                st.session_state.slips.append({
-                    "id": datetime.now().strftime("%H%M%S%f"),
-                    "name": slip_name or default_name,
-                    "bet": bet_amount,
-                    "df": df_new,
-                })
-                st.rerun()
-            else:
-                st.warning("형식에 맞는 픽이 없습니다.")
-
-    with tab3:
-        uploaded = st.file_uploader("엑셀 파일 (.xlsx) 선택", type=["xlsx"])
-        if uploaded is not None and st.button("📥 엑셀 조합 추가", use_container_width=True):
-            df_xl = pd.read_excel(uploaded)
-            for col, default in [("영문홈팀", ""), ("영문원정팀", ""), ("홈점수", 0), ("원정점수", 0), ("상태", "pre"), ("상세", "경기 예정"), ("결과", "예정")]:
-                if col not in df_xl.columns:
-                    df_xl[col] = default
-            st.session_state.slips.append({
-                "id": datetime.now().strftime("%H%M%S%f"),
-                "name": slip_name or default_name,
-                "bet": bet_amount,
-                "df": df_xl,
-            })
-            st.rerun()
-
-# 메인 화면 (등록된 조합이 있을 때)
-if st.session_state.slips:
-    b1, b2, b3 = st.columns([1.2, 1.2, 0.8])
-    with b1:
-        if st.button("🔄 전체 스코어 갱신", use_container_width=True):
-            fetch_espn_scoreboard.clear()
-            st.rerun()
-    with b2:
-        all_dfs = []
-        for s in st.session_state.slips:
-            tmp = s["df"].copy()
-            tmp.insert(0, "조합명", s["name"])
-            all_dfs.append(tmp)
-        merged_df = pd.concat(all_dfs, ignore_index=True)
-        output = io.BytesIO()
-        merged_df.to_excel(output, index=False, engine="openpyxl")
-        st.download_button(
-            label="💾 전체 엑셀 저장",
-            data=output.getvalue(),
-            file_name=f"all_picks_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
-    with b3:
-        if st.button("🗑️ 전체삭제", use_container_width=True):
-            st.session_state.slips = []
-            st.rerun()
-
-    # 각 조합별 ESPN 매칭 및 화면 출력
-    for s_idx, slip in enumerate(st.session_state.slips):
-        df = slip["df"].copy()
-        for idx, row in df.iterrows():
-            if row["상태"] == "manual_post":
-                continue
-            events = fetch_espn_scoreboard(str(row["리그"]).upper(), str(row["날짜"]))
-            matched = match_game(row, events)
-            if matched:
-                df.at[idx, "홈점수"] = matched["home_score"]
-                df.at[idx, "원정점수"] = matched["away_score"]
-                df.at[idx, "상태"] = matched["state"]
-                df.at[idx, "상세"] = matched["detail"]
-            st_eval = "post" if df.at[idx, "상태"] in ("post", "manual_post") else df.at[idx, "상태"]
-            df.at[idx, "결과"] = evaluate_pick(row["유형"], row["선택"], row["기준점"], df.at[idx, "홈점수"], df.at[idx, "원정점수"], st_eval)
-
-        st.session_state.slips[s_idx]["df"] = df
-
-        # 조합 전체 상태 및 배당 계산
-        combo_odds = 1.0
-        has_miss = (df["결과"] == "비적중").any()
-        all_done = df["결과"].isin(["적중", "비적중", "적특"]).all()
-
-        if has_miss:
-            combo_odds = 0.0
-            slip_status = "❌ 미적중"
-        else:
-            for _, r in df.iterrows():
-                if r["결과"] != "적특":
-                    combo_odds *= float(r["배당"])
-            slip_status = "✅ 올킬 적중!" if all_done else "⏳ 진행중"
-
-        est_win = int(slip["bet"] * combo_odds)
-
-        # 조합 헤더 + 개별 삭제 버튼
-        h_col1, h_col2 = st.columns([4, 1])
+            if not HAS_GEN
