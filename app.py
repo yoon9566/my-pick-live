@@ -19,6 +19,56 @@ st.set_page_config(page_title="My Pick Live", page_icon="⚽", layout="centered"
 st.markdown("""
 <style>
 .block-container { padding-top: 1.2rem; padding-bottom: 3rem; max-width: 600px; }
+
+/* 상단 요약 바 */
+.summary-bar {
+    background-color: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 12px;
+    padding: 10px 14px;
+    margin-bottom: 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.85rem;
+    color: #c9d1d9;
+}
+
+/* 조합 아이콘 칩 (st.radio 가로형 커스텀) */
+div[role="radiogroup"] {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 4px;
+    margin-bottom: 12px;
+}
+div[role="radiogroup"] label {
+    background-color: #161b22 !important;
+    border: 1.5px solid #30363d !important;
+    border-radius: 12px !important;
+    padding: 8px 13px !important;
+    margin: 0 !important;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+div[role="radiogroup"] label:has(input:checked) {
+    background-color: #1f6feb !important;
+    border-color: #58a6ff !important;
+    color: #ffffff !important;
+    font-weight: 700 !important;
+    box-shadow: 0 2px 8px rgba(31, 111, 235, 0.35);
+}
+div[role="radiogroup"] label > div:first-child {
+    display: none !important;
+}
+div[role="radiogroup"] label p {
+    font-size: 0.88rem !important;
+    margin: 0 !important;
+    color: inherit !important;
+}
+
+/* 경기 카드 */
 .pick-card {
     border-radius: 12px;
     padding: 12px 14px;
@@ -147,14 +197,12 @@ def match_espn_game(row, events):
     h_key = normalize_name(row.get("영문홈팀") or row.get("홈팀"))
     a_key = normalize_name(row.get("영문원정팀") or row.get("원정팀"))
 
-    # 1차: 홈팀과 원정팀 모두 일치
     for ev in events:
         ev_h = [normalize_name(n) for n in ev["home_names"]]
         ev_a = [normalize_name(n) for n in ev["away_names"]]
         if is_team_match(h_key, ev_h) and is_team_match(a_key, ev_a):
             return ev
 
-    # 2차: 한 팀 영문명이 달라도 상대 팀이 같은 홈/원정 자리에 유일하게 있으면 매칭
     partial = []
     for ev in events:
         ev_h = [normalize_name(n) for n in ev["home_names"]]
@@ -214,10 +262,19 @@ def evaluate_pick(pick_type: str, selection: str, line: float, h_score: int, a_s
 
 def parse_text_picks(raw_text: str):
     rows = []
+    detected_bet = None
+
     for line in raw_text.strip().splitlines():
         line = line.strip().strip("|").strip()
         if not line or line.startswith("#") or line.startswith("회차") or line.startswith("날짜") or line.startswith("```") or line.startswith("---"):
             continue
+
+        if line.upper().startswith("BET"):
+            digits = re.sub(r"[^0-9]", "", line)
+            if digits:
+                detected_bet = int(digits)
+            continue
+
         parts = [p.strip() for p in line.split("|")]
         if len(parts) < 8:
             continue
@@ -280,7 +337,7 @@ def parse_text_picks(raw_text: str):
             "상세": "경기 예정",
             "결과": "예정",
         })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), detected_bet
 
 
 def extract_picks_from_image(image_file, api_key: str):
@@ -294,6 +351,7 @@ def extract_picks_from_image(image_file, api_key: str):
     오늘 날짜는 {today_str}입니다.
     이 프로토/스포츠토토 용지(또는 라이브스코어 가상영수증) 사진을 읽어서 각 경기를 아래 형식으로 한 줄씩 출력해 줘.
     다른 설명이나 인사말은 절대 쓰지 말고, 오직 데이터 줄만 출력해.
+    만약 용지에 베팅금액(개별투표금액, 총투표금액 등)이 적혀 있으면 맨 마지막 줄에 'BET: 숫자' 형식으로 한 줄 추가해 줘(예: BET: 20000).
     형식: 회차 | 경기번호 | 날짜(YYYY-MM-DD) | 리그코드 | 홈팀(한글) | 원정팀(한글) | 유형 | 선택 | 기준점 | 배당 | 영문홈팀 | 영문원정팀
 
     규칙:
@@ -427,7 +485,6 @@ def fetch_scores_via_gemini_search(df: pd.DataFrame, target_indices: list, api_k
 
 
 def update_slip_scores(df: pd.DataFrame, api_key: str):
-    """1단계 ESPN 실시간 API -> 2단계 와이즈토토 -> 3단계 Gemini 구글 검색"""
     df = df.copy()
     unresolved = []
 
@@ -435,7 +492,6 @@ def update_slip_scores(df: pd.DataFrame, api_key: str):
         if row["상태"] == "manual_post":
             continue
 
-        # 1단계: ESPN 실시간 API
         matched_espn, matched_lg = find_espn_with_fallback(row)
         if matched_espn:
             df.at[idx, "리그"] = matched_lg
@@ -445,7 +501,6 @@ def update_slip_scores(df: pd.DataFrame, api_key: str):
             df.at[idx, "상세"] = matched_espn["detail"]
             continue
 
-        # 2단계: 와이즈토토 회차/경기번호 조회
         year = str(row["날짜"])[:4] if len(str(row["날짜"])) >= 4 else str(datetime.now().year)
         round_no = str(row.get("회차", "-"))
         game_no = str(row.get("경기번호", "-"))
@@ -462,7 +517,6 @@ def update_slip_scores(df: pd.DataFrame, api_key: str):
         else:
             unresolved.append(idx)
 
-    # 3단계: 위 두 곳에서 못 찾은 경기는 Gemini 구글 검색으로 일괄 조회
     if unresolved and api_key:
         search_results = fetch_scores_via_gemini_search(df, unresolved, api_key)
         for idx, res in search_results.items():
@@ -480,6 +534,93 @@ def update_slip_scores(df: pd.DataFrame, api_key: str):
     return df
 
 
+def calc_slip_summary(slip: dict):
+    df = slip["df"]
+    combo_odds = 1.0
+    has_miss = (df["결과"] == "비적중").any()
+    all_done = df["결과"].isin(["적중", "비적중", "적특"]).all()
+
+    if has_miss:
+        combo_odds = 0.0
+        status_icon = "❌"
+        status_text = "❌ 미적중"
+    else:
+        for _, r in df.iterrows():
+            if r["결과"] != "적특":
+                combo_odds *= float(r["배당"])
+        if all_done:
+            status_icon = "✅"
+            status_text = "✅ 올킬 적중!"
+        else:
+            status_icon = "⏳"
+            status_text = "⏳ 진행중"
+
+    est_win = int(slip["bet"] * combo_odds)
+    return combo_odds, est_win, status_icon, status_text
+
+
+def render_slip_detail(s_idx: int, slip: dict):
+    df = slip["df"]
+    combo_odds, est_win, _, status_text = calc_slip_summary(slip)
+
+    h_col1, h_col2 = st.columns([4, 1])
+    with h_col1:
+        st.markdown(f"### 📁 {slip['name']}  `{status_text}`")
+        st.caption(f"{len(df)}폴더 · 배팅 **{slip['bet']:,}원** · 조합배당 **{combo_odds:.2f}배** · 예상당첨 **{est_win:,}원**")
+    with h_col2:
+        if st.button("삭제", key=f"del_{slip['id']}", use_container_width=True):
+            st.session_state.slips.pop(s_idx)
+            st.rerun()
+
+    for idx, row in df.iterrows():
+        res = row["결과"]
+        c_cls, b_cls = {
+            "적중": ("card-hit", "bg-hit"),
+            "비적중": ("card-miss", "bg-miss"),
+            "적특": ("card-void", "bg-void"),
+            "진행중": ("card-live", "bg-live"),
+        }.get(res, ("card-pre", "bg-pre"))
+
+        line_txt = f" ({row['기준점']:+g})" if row["유형"] == "핸디캡" else (f" ({row['기준점']:g})" if "언" in str(row["유형"]) else "")
+        score_txt = f"{int(row['홈점수'])} : {int(row['원정점수'])}" if res != "예정" else "VS"
+        meta_no = f"{row['회차']}회 #{row['경기번호']} · " if row.get("회차", "-") != "-" and row.get("경기번호", "-") != "-" else ""
+
+        st.markdown(f"""
+        <div class="pick-card {c_cls}">
+            <div class="card-top">
+                <span>{meta_no}{row['날짜']} · {row['상세']}</span>
+                <span class="badge {b_cls}">{res}</span>
+            </div>
+            <div class="match-row">
+                <span style="flex:1; text-align:left;">{row['홈팀']}</span>
+                <span class="score-box">{score_txt}</span>
+                <span style="flex:1; text-align:right;">{row['원정팀']}</span>
+            </div>
+            <div class="pick-info">
+                <span>픽: <b>{row['유형']} {row['선택']}{line_txt}</b></span>
+                <span>배당: <b>{float(row['배당']):.2f}</b></span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        with st.expander(f"✏️ {row['홈팀']} vs {row['원정팀']} 수동 입력", expanded=False):
+            sc1, sc2, sc3 = st.columns([1, 1, 1])
+            new_h = sc1.number_input("홈", min_value=0, value=int(row["홈점수"]), key=f"h_{slip['id']}_{idx}")
+            new_a = sc2.number_input("원정", min_value=0, value=int(row["원정점수"]), key=f"a_{slip['id']}_{idx}")
+            new_st = sc3.selectbox("상태", ["종료", "진행중", "예정", "적특"], key=f"s_{slip['id']}_{idx}")
+            if st.button("적용", key=f"btn_{slip['id']}_{idx}", use_container_width=True):
+                st.session_state.slips[s_idx]["df"].at[idx, "홈점수"] = new_h
+                st.session_state.slips[s_idx]["df"].at[idx, "원정점수"] = new_a
+                st_code = {"종료": "manual_post", "진행중": "in", "예정": "pre", "적특": "canceled"}[new_st]
+                st.session_state.slips[s_idx]["df"].at[idx, "상태"] = st_code
+                st.session_state.slips[s_idx]["df"].at[idx, "상세"] = f"수동({new_st})"
+                st_eval = "post" if st_code == "manual_post" else st_code
+                st.session_state.slips[s_idx]["df"].at[idx, "결과"] = evaluate_pick(
+                    row["유형"], row["선택"], row["기준점"], new_h, new_a, st_eval
+                )
+                st.rerun()
+
+
 if "slips" not in st.session_state:
     st.session_state.slips = []
 
@@ -487,42 +628,60 @@ api_key = st.secrets.get("GEMINI_API_KEY", "")
 
 st.title("⚽ My Pick Live")
 
-with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", expanded=len(st.session_state.slips) == 0):
+with st.expander("➕ 새 조합 추가하기 (사진 여러 장 / 텍스트 / 엑셀)", expanded=len(st.session_state.slips) == 0):
     c_name, c_bet = st.columns([2, 1])
-    default_name = f"조합 #{len(st.session_state.slips) + 1}"
-    slip_name = c_name.text_input("조합 이름", value=default_name)
-    bet_amount = c_bet.number_input("배팅금(원)", min_value=0, value=10000, step=5000)
+    next_num = len(st.session_state.slips) + 1
+    default_name = f"조합 #{next_num}"
+    slip_name = c_name.text_input("조합 이름 (여러 장은 자동 번호)", value=default_name)
+    bet_amount = c_bet.number_input("기본 배팅금(원)", min_value=0, value=10000, step=5000)
 
-    tab1, tab2, tab3 = st.tabs(["📸 사진 올리기", "📋 텍스트 붙여넣기", "📊 엑셀 업로드"])
+    tab1, tab2, tab3 = st.tabs(["📸 사진 올리기 (여러 장 가능)", "📋 텍스트 붙여넣기", "📊 엑셀 업로드"])
 
     with tab1:
         if not api_key:
             st.warning("사진 인식 및 결과 조회를 쓰려면 Streamlit Secrets에 GEMINI_API_KEY를 등록해 주세요.")
-        img_file = st.file_uploader("프로토 용지 또는 배팅 캡처 선택", type=["jpg", "jpeg", "png"])
-        if img_file is not None and st.button("🔍 사진 읽어서 조합 추가", use_container_width=True, type="primary"):
+        img_files = st.file_uploader(
+            "프로토 용지 또는 배팅 캡처 선택 (여러 장 한 번에 선택 가능)",
+            type=["jpg", "jpeg", "png"],
+            accept_multiple_files=True,
+        )
+        if img_files and st.button(f"🔍 사진 {len(img_files)}장 읽어서 조합 추가", use_container_width=True, type="primary"):
             if not HAS_GENAI:
                 st.error("google-genai 패키지가 설치되지 않았습니다.")
             elif not api_key:
                 st.error("GEMINI_API_KEY가 설정되지 않았습니다.")
             else:
-                with st.spinner("사진을 읽고 실시간 스코어를 조회하는 중..."):
+                added_count = 0
+                progress_bar = st.progress(0, text="사진 분석 준비 중...")
+                for i, img_f in enumerate(img_files):
+                    progress_bar.progress(int((i / len(img_files)) * 100), text=f"📸 {i+1}/{len(img_files)}번째 사진 읽고 결과 조회 중...")
                     try:
-                        extracted_text = extract_picks_from_image(img_file, api_key)
-                        df_img = parse_text_picks(extracted_text)
+                        extracted_text = extract_picks_from_image(img_f, api_key)
+                        df_img, detected_bet = parse_text_picks(extracted_text)
                         if not df_img.empty:
                             df_img = update_slip_scores(df_img, api_key)
+                            cur_idx = len(st.session_state.slips) + 1
+                            if len(img_files) == 1:
+                                final_name = slip_name or f"조합 #{cur_idx}"
+                            else:
+                                base_label = slip_name if slip_name and slip_name != default_name else "조합"
+                                final_name = f"{base_label} #{cur_idx}" if base_label == "조합" else f"{base_label}-{i+1}"
+
+                            final_bet = detected_bet if (bet_amount == 10000 and detected_bet) else bet_amount
                             st.session_state.slips.append({
-                                "id": datetime.now().strftime("%H%M%S%f"),
-                                "name": slip_name or default_name,
-                                "bet": bet_amount,
+                                "id": f"{datetime.now().strftime('%H%M%S%f')}_{i}",
+                                "name": final_name,
+                                "bet": final_bet,
                                 "df": df_img,
                             })
-                            st.rerun()
+                            added_count += 1
                         else:
-                            st.error("경기를 인식하지 못했습니다. 사진이 선명한지 확인해 주세요.")
-                            st.code(extracted_text)
+                            st.warning(f"{i+1}번째 사진에서 경기를 인식하지 못했습니다.")
                     except Exception as e:
-                        st.error(f"인식 중 오류 발생: {e}")
+                        st.error(f"{i+1}번째 사진 인식 중 오류: {e}")
+                progress_bar.empty()
+                if added_count > 0:
+                    st.rerun()
 
     with tab2:
         raw_input = st.text_area(
@@ -531,14 +690,15 @@ with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", ex
             placeholder="147 | 8298 | 2026-12-11 | NBA | 댈러스 | 포틀랜드 | 승무패 | 홈승 | 0 | 1.73 | Dallas Mavericks | Portland Trail Blazers",
         )
         if st.button("✅ 텍스트 조합 추가", use_container_width=True, type="primary"):
-            df_new = parse_text_picks(raw_input)
+            df_new, detected_bet = parse_text_picks(raw_input)
             if not df_new.empty:
                 with st.spinner("경기 결과 조회 중..."):
                     df_new = update_slip_scores(df_new, api_key)
+                final_bet = detected_bet if (bet_amount == 10000 and detected_bet) else bet_amount
                 st.session_state.slips.append({
                     "id": datetime.now().strftime("%H%M%S%f"),
                     "name": slip_name or default_name,
-                    "bet": bet_amount,
+                    "bet": final_bet,
                     "df": df_new,
                 })
                 st.rerun()
@@ -566,6 +726,7 @@ with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", ex
             st.rerun()
 
 if st.session_state.slips:
+    # 상단 액션 버튼
     b1, b2, b3 = st.columns([1.3, 1.1, 0.8])
     with b1:
         if st.button("🔄 전체 결과 갱신", use_container_width=True):
@@ -596,81 +757,40 @@ if st.session_state.slips:
             st.session_state.slips = []
             st.rerun()
 
-    for s_idx, slip in enumerate(st.session_state.slips):
-        df = slip["df"]
+    # 전체 조합 합산 요약 바
+    total_bet = sum(s["bet"] for s in st.session_state.slips)
+    total_est = sum(calc_slip_summary(s)[1] for s in st.session_state.slips)
+    st.markdown(f"""
+    <div class="summary-bar">
+        <span>총 <b>{len(st.session_state.slips)}개 조합</b></span>
+        <span>총 배팅 <b>{total_bet:,}원</b></span>
+        <span>예상 당첨 <b>{total_est:,}원</b></span>
+    </div>
+    """, unsafe_allow_html=True)
 
-        combo_odds = 1.0
-        has_miss = (df["결과"] == "비적중").any()
-        all_done = df["결과"].isin(["적중", "비적중", "적특"]).all()
+    # 간단한 아이콘 버튼 바 (누르면 해당 조합만 크게 표시)
+    chip_labels = []
+    for i, s in enumerate(st.session_state.slips):
+        _, _, icon, _ = calc_slip_summary(s)
+        short_title = s["name"].replace("조합 #", "조합 ")
+        chip_labels.append(f"📁 {short_title} {icon}")
+    chip_labels.append("📑 전체보기")
 
-        if has_miss:
-            combo_odds = 0.0
-            slip_status = "❌ 미적중"
-        else:
-            for _, r in df.iterrows():
-                if r["결과"] != "적특":
-                    combo_odds *= float(r["배당"])
-            slip_status = "✅ 올킬 적중!" if all_done else "⏳ 진행중"
+    selected_chip = st.radio(
+        "조합 선택",
+        options=chip_labels,
+        horizontal=True,
+        label_visibility="collapsed",
+        key="slip_selector_chips",
+    )
 
-        est_win = int(slip["bet"] * combo_odds)
-
-        h_col1, h_col2 = st.columns([4, 1])
-        with h_col1:
-            st.markdown(f"### 📁 {slip['name']}  `{slip_status}`")
-            st.caption(f"{len(df)}폴더 · 조합배당 **{combo_odds:.2f}배** · 예상당첨 **{est_win:,}원**")
-        with h_col2:
-            if st.button("삭제", key=f"del_{slip['id']}", use_container_width=True):
-                st.session_state.slips.pop(s_idx)
-                st.rerun()
-
-        for idx, row in df.iterrows():
-            res = row["결과"]
-            c_cls, b_cls = {
-                "적중": ("card-hit", "bg-hit"),
-                "비적중": ("card-miss", "bg-miss"),
-                "적특": ("card-void", "bg-void"),
-                "진행중": ("card-live", "bg-live"),
-            }.get(res, ("card-pre", "bg-pre"))
-
-            line_txt = f" ({row['기준점']:+g})" if row["유형"] == "핸디캡" else (f" ({row['기준점']:g})" if "언" in str(row["유형"]) else "")
-            score_txt = f"{int(row['홈점수'])} : {int(row['원정점수'])}" if res != "예정" else "VS"
-            meta_no = f"{row['회차']}회 #{row['경기번호']} · " if row.get("회차", "-") != "-" and row.get("경기번호", "-") != "-" else ""
-
-            st.markdown(f"""
-            <div class="pick-card {c_cls}">
-                <div class="card-top">
-                    <span>{meta_no}{row['날짜']} · {row['상세']}</span>
-                    <span class="badge {b_cls}">{res}</span>
-                </div>
-                <div class="match-row">
-                    <span style="flex:1; text-align:left;">{row['홈팀']}</span>
-                    <span class="score-box">{score_txt}</span>
-                    <span style="flex:1; text-align:right;">{row['원정팀']}</span>
-                </div>
-                <div class="pick-info">
-                    <span>픽: <b>{row['유형']} {row['선택']}{line_txt}</b></span>
-                    <span>배당: <b>{float(row['배당']):.2f}</b></span>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-            with st.expander(f"✏️ {row['홈팀']} vs {row['원정팀']} 수동 입력", expanded=False):
-                sc1, sc2, sc3 = st.columns([1, 1, 1])
-                new_h = sc1.number_input("홈", min_value=0, value=int(row["홈점수"]), key=f"h_{slip['id']}_{idx}")
-                new_a = sc2.number_input("원정", min_value=0, value=int(row["원정점수"]), key=f"a_{slip['id']}_{idx}")
-                new_st = sc3.selectbox("상태", ["종료", "진행중", "예정", "적특"], key=f"s_{slip['id']}_{idx}")
-                if st.button("적용", key=f"btn_{slip['id']}_{idx}", use_container_width=True):
-                    st.session_state.slips[s_idx]["df"].at[idx, "홈점수"] = new_h
-                    st.session_state.slips[s_idx]["df"].at[idx, "원정점수"] = new_a
-                    st_code = {"종료": "manual_post", "진행중": "in", "예정": "pre", "적특": "canceled"}[new_st]
-                    st.session_state.slips[s_idx]["df"].at[idx, "상태"] = st_code
-                    st.session_state.slips[s_idx]["df"].at[idx, "상세"] = f"수동({new_st})"
-                    st_eval = "post" if st_code == "manual_post" else st_code
-                    st.session_state.slips[s_idx]["df"].at[idx, "결과"] = evaluate_pick(
-                        row["유형"], row["선택"], row["기준점"], new_h, new_a, st_eval
-                    )
-                    st.rerun()
-
-        st.divider()
+    if selected_chip == "📑 전체보기":
+        for s_idx, slip in enumerate(st.session_state.slips):
+            render_slip_detail(s_idx, slip)
+            st.divider()
+    else:
+        sel_idx = chip_labels.index(selected_chip)
+        if sel_idx < len(st.session_state.slips):
+            render_slip_detail(sel_idx, st.session_state.slips[sel_idx])
 else:
-    st.info("위 '➕ 새 조합 추가하기'를 열어 사진이나 텍스트로 조합을 추가해 보세요. 여러 조합을 계속 추가할 수 있습니다.")
+    st.info("위 '➕ 새 조합 추가하기'를 열어 프로토 용지 사진을 여러 장 한 번에 올려보세요!")
