@@ -214,7 +214,7 @@ def extract_picks_from_image(image_file, api_key: str):
     - 기준점은 핸디캡이나 언오버 숫자(예: -1.0, 1.0, 2.5), 일반 승무패는 0.
     - 영문홈팀과 영문원정팀은 ESPN에서 검색되는 표준 영문 팀명으로 적어줘(예: D자그레 -> Dinamo Zagreb).
     """
-    response = client.models.generate_content(model="gemini-2.5-flash", contents=[prompt, img])
+    response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=[prompt, img])
     return response.text
 
 # 세션 상태 초기화 (여러 조합 리스트로 관리)
@@ -360,57 +360,3 @@ if st.session_state.slips:
 
         # 조합 헤더 + 개별 삭제 버튼
         h_col1, h_col2 = st.columns([4, 1])
-        with h_col1:
-            st.markdown(f"### 📁 {slip['name']}  `{slip_status}`")
-            st.caption(f"{len(df)}폴더 · 조합배당 **{combo_odds:.2f}배** · 예상당첨 **{est_win:,}원**")
-        with h_col2:
-            if st.button("삭제", key=f"del_{slip['id']}", use_container_width=True):
-                st.session_state.slips.pop(s_idx)
-                st.rerun()
-
-        # 경기 카드 출력
-        for idx, row in df.iterrows():
-            res = row["결과"]
-            c_cls, b_cls = {
-                "적중": ("card-hit", "bg-hit"),
-                "비적중": ("card-miss", "bg-miss"),
-                "적특": ("card-void", "bg-void"),
-                "진행중": ("card-live", "bg-live"),
-            }.get(res, ("card-pre", "bg-pre"))
-
-            line_txt = f" ({row['기준점']:+g})" if row["유형"] == "핸디캡" else (f" ({row['기준점']:g})" if "언" in str(row["유형"]) else "")
-            score_txt = f"{int(row['홈점수'])} : {int(row['원정점수'])}" if res != "예정" else "VS"
-
-            st.markdown(f"""
-            <div class="pick-card {c_cls}">
-                <div class="card-top">
-                    <span>{row['날짜']} · {row['리그']} · {row['상세']}</span>
-                    <span class="badge {b_cls}">{res}</span>
-                </div>
-                <div class="match-row">
-                    <span style="flex:1; text-align:left;">{row['홈팀']}</span>
-                    <span class="score-box">{score_txt}</span>
-                    <span style="flex:1; text-align:right;">{row['원정팀']}</span>
-                </div>
-                <div class="pick-info">
-                    <span>픽: <b>{row['유형']} {row['선택']}{line_txt}</b></span>
-                    <span>배당: <b>{float(row['배당']):.2f}</b></span>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-            with st.expander(f"✏️ {row['홈팀']} vs {row['원정팀']} 수동 입력", expanded=False):
-                sc1, sc2, sc3 = st.columns([1, 1, 1])
-                new_h = sc1.number_input("홈", min_value=0, value=int(row["홈점수"]), key=f"h_{slip['id']}_{idx}")
-                new_a = sc2.number_input("원정", min_value=0, value=int(row["원정점수"]), key=f"a_{slip['id']}_{idx}")
-                new_st = sc3.selectbox("상태", ["종료", "진행중", "예정", "적특"], key=f"s_{slip['id']}_{idx}")
-                if st.button("적용", key=f"btn_{slip['id']}_{idx}", use_container_width=True):
-                    st.session_state.slips[s_idx]["df"].at[idx, "홈점수"] = new_h
-                    st.session_state.slips[s_idx]["df"].at[idx, "원정점수"] = new_a
-                    st.session_state.slips[s_idx]["df"].at[idx, "상태"] = {"종료": "manual_post", "진행중": "in", "예정": "pre", "적특": "canceled"}[new_st]
-                    st.session_state.slips[s_idx]["df"].at[idx, "상세"] = f"수동({new_st})"
-                    st.rerun()
-
-        st.divider()
-else:
-    st.info("위 '➕ 새 조합 추가하기'를 열어 사진이나 텍스트로 조합을 추가해 보세요. 여러 조합을 계속 추가할 수 있습니다.")
