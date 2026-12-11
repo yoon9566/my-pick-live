@@ -1,6 +1,7 @@
 import io
 import re
-from datetime import datetime
+import unicodedata
+from datetime import datetime, timedelta
 import pandas as pd
 import requests
 import streamlit as st
@@ -46,6 +47,137 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+LEAGUE_ENDPOINTS = {
+    "EPL": ("soccer", "eng.1"),
+    "LALIGA": ("soccer", "esp.1"),
+    "SERIEA": ("soccer", "ita.1"),
+    "BUNDESLIGA": ("soccer", "ger.1"),
+    "LIGUE1": ("soccer", "fra.1"),
+    "EREDIVISIE": ("soccer", "ned.1"),
+    "UCL": ("soccer", "uefa.champions"),
+    "UEL": ("soccer", "uefa.europa"),
+    "UECL": ("soccer", "uefa.europa.conf"),
+    "KLEAGUE": ("soccer", "kor.1"),
+    "NBA": ("basketball", "nba"),
+    "MLB": ("baseball", "mlb"),
+    "NHL": ("hockey", "nhl"),
+}
+
+FALLBACK_GROUPS = {
+    "UCL": ["UEL", "UECL"],
+    "UEL": ["UECL", "UCL"],
+    "UECL": ["UEL", "UCL"],
+    "ETC": ["UEL", "UECL", "UCL", "EPL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1", "NBA"],
+    "EPL": ["UCL", "UEL", "UECL"],
+    "LALIGA": ["UCL", "UEL", "UECL"],
+    "SERIEA": ["UCL", "UEL", "UECL"],
+    "BUNDESLIGA": ["UCL", "UEL", "UECL"],
+    "LIGUE1": ["UCL", "UEL", "UECL"],
+    "EREDIVISIE": ["UCL", "UEL", "UECL"],
+}
+
+
+def normalize_name(name: str) -> str:
+    s = str(name).lower()
+    s = s.replace("ı", "i").replace("ø", "o").replace("ł", "l").replace("ß", "ss")
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9가-힣]", "", s)
+
+
+@st.cache_data(ttl=120)
+def fetch_espn_scoreboard(league_code: str, date_str: str):
+    if league_code not in LEAGUE_ENDPOINTS:
+        return []
+    sport, league = LEAGUE_ENDPOINTS[league_code]
+    results = []
+    try:
+        base_dt = datetime.strptime(date_str, "%Y-%m-%d")
+        dates_to_check = [(base_dt + timedelta(days=d)).strftime("%Y%m%d") for d in (0, -1, 1)]
+    except Exception:
+        dates_to_check = [datetime.now().strftime("%Y%m%d")]
+
+    for d_str in dates_to_check:
+        url = f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard?dates={d_str}"
+        try:
+            res = requests.get(url, timeout=3)
+            if res.status_code != 200:
+                continue
+            data = res.json()
+            for ev in data.get("events", []):
+                comp = ev.get("competitions", [{}])[0]
+                competitors = comp.get("competitors", [])
+                if len(competitors) < 2:
+                    continue
+                home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
+                away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
+                status_obj = ev.get("status", {}).get("type", {})
+                results.append({
+                    "home_names": [
+                        home.get("team", {}).get("displayName", ""),
+                        home.get("team", {}).get("shortDisplayName", ""),
+                        home.get("team", {}).get("abbreviation", ""),
+                    ],
+                    "away_names": [
+                        away.get("team", {}).get("displayName", ""),
+                        away.get("team", {}).get("shortDisplayName", ""),
+                        away.get("team", {}).get("abbreviation", ""),
+                    ],
+                    "home_score": int(home.get("score", 0)) if str(home.get("score", "")).isdigit() else 0,
+                    "away_score": int(away.get("score", 0)) if str(away.get("score", "")).isdigit() else 0,
+                    "state": status_obj.get("state", "pre"),
+                    "detail": status_obj.get("shortDetail", ""),
+                })
+        except Exception:
+            continue
+    return results
+
+
+def is_team_match(key: str, names: list) -> bool:
+    if not key or len(key) < 3:
+        return False
+    return any(key in n or n in key for n in names if n and len(n) >= 3)
+
+
+def match_espn_game(row, events):
+    h_key = normalize_name(row.get("영문홈팀") or row.get("홈팀"))
+    a_key = normalize_name(row.get("영문원정팀") or row.get("원정팀"))
+
+    # 1차: 홈팀과 원정팀 모두 일치
+    for ev in events:
+        ev_h = [normalize_name(n) for n in ev["home_names"]]
+        ev_a = [normalize_name(n) for n in ev["away_names"]]
+        if is_team_match(h_key, ev_h) and is_team_match(a_key, ev_a):
+            return ev
+
+    # 2차: 한 팀 영문명(예: 리가FC vs RFS)이 달라도 상대 팀이 같은 홈/원정 자리에 유일하게 있으면 매칭
+    partial = []
+    for ev in events:
+        ev_h = [normalize_name(n) for n in ev["home_names"]]
+        ev_a = [normalize_name(n) for n in ev["away_names"]]
+        if is_team_match(h_key, ev_h) or is_team_match(a_key, ev_a):
+            partial.append(ev)
+    if len(partial) == 1:
+        return partial[0]
+
+    return None
+
+
+def find_espn_with_fallback(row):
+    primary = str(row.get("리그", "ETC")).upper()
+    date_str = str(row["날짜"])
+    candidates = ([primary] if primary in LEAGUE_ENDPOINTS else []) + FALLBACK_GROUPS.get(primary, ["UEL", "UECL", "UCL"])
+    seen = set()
+    for lg in candidates:
+        if lg in seen or lg not in LEAGUE_ENDPOINTS:
+            continue
+        seen.add(lg)
+        events = fetch_espn_scoreboard(lg, date_str)
+        matched = match_espn_game(row, events)
+        if matched:
+            return matched, lg
+    return None, primary
+
 
 def evaluate_pick(pick_type: str, selection: str, line: float, h_score: int, a_score: int, state: str):
     if state == "pre":
@@ -79,15 +211,13 @@ def evaluate_pick(pick_type: str, selection: str, line: float, h_score: int, a_s
 def parse_text_picks(raw_text: str):
     rows = []
     for line in raw_text.strip().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or line.startswith("회차") or line.startswith("날짜") or line.startswith("```"):
+        line = line.strip().strip("|").strip()
+        if not line or line.startswith("#") or line.startswith("회차") or line.startswith("날짜") or line.startswith("```") or line.startswith("---"):
             continue
         parts = [p.strip() for p in line.split("|")]
         if len(parts) < 8:
             continue
 
-        # 새 형식: 회차 | 경기번호 | 날짜 | 리그 | 홈팀 | 원정팀 | 유형 | 선택 | 기준점 | 배당
-        # 구 형식: 날짜 | 리그 | 홈팀 | 원정팀 | 유형 | 선택 | 기준점 | 배당 | ...
         is_old_format = bool(re.match(r"^\d{4}-\d{2}-\d{2}$", parts[0]))
         if is_old_format:
             round_no = "-"
@@ -100,6 +230,8 @@ def parse_text_picks(raw_text: str):
             selection = parts[5]
             line_raw = parts[6]
             odds_raw = parts[7]
+            eng_home = parts[8] if len(parts) > 8 else home_team
+            eng_away = parts[9] if len(parts) > 9 else away_team
         else:
             if len(parts) < 10:
                 continue
@@ -113,6 +245,8 @@ def parse_text_picks(raw_text: str):
             selection = parts[7]
             line_raw = parts[8]
             odds_raw = parts[9]
+            eng_home = parts[10] if len(parts) > 10 else home_team
+            eng_away = parts[11] if len(parts) > 11 else away_team
 
         try:
             line_val = float(line_raw) if line_raw not in ("", "-") else 0.0
@@ -134,6 +268,8 @@ def parse_text_picks(raw_text: str):
             "선택": selection,
             "기준점": line_val,
             "배당": odds_val,
+            "영문홈팀": eng_home,
+            "영문원정팀": eng_away,
             "홈점수": 0,
             "원정점수": 0,
             "상태": "pre",
@@ -149,17 +285,18 @@ def extract_picks_from_image(image_file, api_key: str):
     prompt = """
     이 프로토/스포츠토토 용지(또는 배팅 내역) 사진을 읽어서 각 경기를 아래 형식으로 한 줄씩 출력해 줘.
     다른 설명이나 인사말은 절대 쓰지 말고, 오직 데이터 줄만 출력해.
-    형식: 회차 | 경기번호 | 날짜(YYYY-MM-DD) | 리그코드 | 홈팀(한글) | 원정팀(한글) | 유형 | 선택 | 기준점 | 배당
+    형식: 회차 | 경기번호 | 날짜(YYYY-MM-DD) | 리그코드 | 홈팀(한글) | 원정팀(한글) | 유형 | 선택 | 기준점 | 배당 | 영문홈팀 | 영문원정팀
 
     규칙:
     - 회차: 용지에 적힌 회차 숫자만 (예: 146회차 -> 146). 없으면 -.
     - 경기번호: 각 경기 앞의 숫자만 (예: H 8339 -> 8339, H *8358 -> 8358). 없으면 -.
     - 날짜: 경기일자 또는 최종경기일자 (YYYY-MM-DD).
-    - 리그코드: 축구/농구/배구/야구 등 추정되는 리그(EPL, UEL, UCL, NBA, KBL, WKBL, KBO, VLEAGUE 등). 모르면 ETC.
+    - 리그코드: EPL, LALIGA, SERIEA, BUNDESLIGA, LIGUE1, EREDIVISIE, UCL, UEL, UECL, KLEAGUE, NBA, MLB, NHL, KBO, KBL, WKBL, VLEAGUE, ETC 중 하나. (목/금 새벽 유럽 대항전은 주로 UEL 또는 UECL)
     - 유형: 승무패, 핸디캡, 언오버 중 하나. (H가 붙거나 +/- 숫자가 있으면 핸디캡, U/O는 언오버)
     - 선택: 승/패는 홈승/원정승/무, 언오버는 오버/언더로 변환.
     - 기준점: 핸디캡이나 언오버 숫자(예: -1.0, 1.0, 2.5), 일반 승무패는 0.
     - 배당: 소수점 배당률 (예: 2.23).
+    - 영문홈팀, 영문원정팀: ESPN에서 검색되는 표준 영문 팀명 (예: D자그레 -> Dinamo Zagreb, 리가FC -> RFS, 베식타시 -> Besiktas).
     """
     response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=[prompt, img])
     return response.text
@@ -167,7 +304,6 @@ def extract_picks_from_image(image_file, api_key: str):
 
 @st.cache_data(ttl=120)
 def fetch_wisetoto_round(year: str, round_no: str):
-    """방법 1: 와이즈토토 회차/경기번호 기반 결과 조회 (해외 IP 차단 시 빈 딕셔너리 반환)"""
     if not year or not round_no or round_no == "-":
         return {}
     url = f"https://www.wisetoto.com/util/gameinfo/get_proto_list.htm?game_category=pt1&game_year={year}&game_round={round_no}"
@@ -214,24 +350,30 @@ def fetch_wisetoto_round(year: str, round_no: str):
 
 
 def fetch_scores_via_gemini_search(df: pd.DataFrame, target_indices: list, api_key: str):
-    """방법 2: 와이즈토토에서 못 찾은 경기를 Gemini 구글 검색으로 일괄 조회"""
     if not HAS_GENAI or not api_key or not target_indices:
         return {}
 
     lines = []
     for idx in target_indices:
         r = df.loc[idx]
-        round_info = f"프로토 {r['회차']}회차 {r['경기번호']}번" if r["회차"] != "-" and r["경기번호"] != "-" else ""
-        lines.append(f"{idx} | {round_info} | {r['날짜']} | {r['홈팀']} vs {r['원정팀']}")
+        try:
+            dt_obj = datetime.strptime(str(r["날짜"]), "%Y-%m-%d")
+            prev_dt = (dt_obj - timedelta(days=1)).strftime("%Y-%m-%d")
+            date_hint = f"{prev_dt} ~ {r['날짜']}"
+        except Exception:
+            date_hint = str(r["날짜"])
+        eng_hint = f"({r.get('영문홈팀', '')} vs {r.get('영문원정팀', '')})" if r.get("영문홈팀") else ""
+        lines.append(f"{idx} | {date_hint} | {r['홈팀']} vs {r['원정팀']} {eng_hint}")
 
     prompt = (
-        "아래 스포츠 경기들의 실제 경기 스코어와 진행 상태를 구글 검색으로 정확히 확인해서 출력해 줘.\n"
-        "다른 설명은 절대 쓰지 말고, 반드시 아래 형식으로 한 줄씩만 출력해.\n"
+        "아래 스포츠 경기들의 실제 경기 최종 스코어 또는 현재 진행 스코어를 구글 검색으로 찾아서 출력해 줘.\n"
+        "한국 시간(KST) 새벽 경기는 현지 날짜가 하루 전이므로 제시된 날짜 범위에서 검색해.\n"
+        "마크다운 표(|---|)나 인사말은 절대 쓰지 말고, 반드시 아래 형식으로만 한 줄씩 출력해.\n"
         "형식: 번호 | 홈점수 | 원정점수 | 상태 | 상세\n"
-        "- 번호: 입력된 맨 앞 숫자 그대로\n"
-        "- 홈점수, 원정점수: 숫자 (아직 시작 전이면 0)\n"
-        "- 상태: pre(예정), in(진행중), post(종료), canceled(취소/연기) 중 하나\n"
-        "- 상세: 종료, 후반 75분, 경기 예정 등 짧은 상태 설명\n\n"
+        "- 번호: 맨 앞 숫자 그대로\n"
+        "- 홈점수, 원정점수: 정수 (시작 전이면 0)\n"
+        "- 상태: pre(예정), in(진행중), post(종료), canceled(취소) 중 하나\n"
+        "- 상세: 종료, 후반 70분, 경기 예정 등 짧은 상태\n\n"
         + "\n".join(lines)
     )
 
@@ -245,17 +387,23 @@ def fetch_scores_via_gemini_search(df: pd.DataFrame, target_indices: list, api_k
                 tools=[types.Tool(google_search=types.GoogleSearch())]
             ),
         )
-        for line in (response.text or "").strip().splitlines():
+        for raw_line in (response.text or "").strip().splitlines():
+            line = raw_line.strip().strip("|").strip()
+            if not line or line.startswith("---") or line.startswith("번호"):
+                continue
             parts = [p.strip() for p in line.split("|")]
             if len(parts) < 5:
                 continue
             try:
-                idx = int(re.sub(r"[^0-9]", "", parts[0]))
+                idx_str = re.sub(r"[^0-9]", "", parts[0])
+                if not idx_str:
+                    continue
+                idx = int(idx_str)
                 h_sc = int(re.sub(r"[^0-9]", "", parts[1]) or 0)
                 a_sc = int(re.sub(r"[^0-9]", "", parts[2]) or 0)
                 st_val = parts[3].lower()
                 if st_val not in ("pre", "in", "post", "canceled"):
-                    st_val = "post" if "종료" in parts[4] else "pre"
+                    st_val = "post" if "종료" in parts[4] or "ft" in parts[4].lower() else "pre"
                 parsed[idx] = {
                     "home_score": h_sc,
                     "away_score": a_sc,
@@ -270,31 +418,42 @@ def fetch_scores_via_gemini_search(df: pd.DataFrame, target_indices: list, api_k
 
 
 def update_slip_scores(df: pd.DataFrame, api_key: str):
-    """1단계 와이즈토토 조회 -> 2단계 미해결 경기 구글 검색 자동 보완"""
+    """1단계 ESPN 실시간 API -> 2단계 와이즈토토 -> 3단계 Gemini 구글 검색"""
     df = df.copy()
     unresolved = []
 
     for idx, row in df.iterrows():
         if row["상태"] == "manual_post":
             continue
+
+        # 1단계: ESPN 실시간 API (해외 축구·농구·야구 등)
+        matched_espn, matched_lg = find_espn_with_fallback(row)
+        if matched_espn:
+            df.at[idx, "리그"] = matched_lg
+            df.at[idx, "홈점수"] = matched_espn["home_score"]
+            df.at[idx, "원정점수"] = matched_espn["away_score"]
+            df.at[idx, "상태"] = matched_espn["state"]
+            df.at[idx, "상세"] = matched_espn["detail"]
+            continue
+
+        # 2단계: 와이즈토토 회차/경기번호 조회
         year = str(row["날짜"])[:4] if len(str(row["날짜"])) >= 4 else str(datetime.now().year)
         round_no = str(row.get("회차", "-"))
         game_no = str(row.get("경기번호", "-"))
-
-        matched = None
+        matched_wt = None
         if round_no != "-" and game_no != "-":
             wt_games = fetch_wisetoto_round(year, round_no)
-            matched = wt_games.get(game_no)
+            matched_wt = wt_games.get(game_no)
 
-        if matched:
-            df.at[idx, "홈점수"] = matched["home_score"]
-            df.at[idx, "원정점수"] = matched["away_score"]
-            df.at[idx, "상태"] = matched["state"]
-            df.at[idx, "상세"] = matched["detail"]
+        if matched_wt:
+            df.at[idx, "홈점수"] = matched_wt["home_score"]
+            df.at[idx, "원정점수"] = matched_wt["away_score"]
+            df.at[idx, "상태"] = matched_wt["state"]
+            df.at[idx, "상세"] = matched_wt["detail"]
         else:
             unresolved.append(idx)
 
-    # 2단계: 와이즈토토에서 못 가져온 경기는 Gemini 구글 검색으로 일괄 조회
+    # 3단계: 위 두 곳에서 못 찾은 경기(국내 농구/배구/야구 등)는 Gemini 구글 검색으로 일괄 조회
     if unresolved and api_key:
         search_results = fetch_scores_via_gemini_search(df, unresolved, api_key)
         for idx, res in search_results.items():
@@ -304,7 +463,6 @@ def update_slip_scores(df: pd.DataFrame, api_key: str):
                 df.at[idx, "상태"] = res["state"]
                 df.at[idx, "상세"] = res["detail"]
 
-    # 최종 적중/비적중 판정
     for idx, row in df.iterrows():
         st_eval = "post" if row["상태"] in ("post", "manual_post") else row["상태"]
         df.at[idx, "결과"] = evaluate_pick(
@@ -330,7 +488,7 @@ with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", ex
 
     with tab1:
         if not api_key:
-            st.warning("사진 인식 및 결과 자동 조회를 쓰려면 Streamlit Secrets에 GEMINI_API_KEY를 등록해 주세요.")
+            st.warning("사진 인식 및 결과 조회를 쓰려면 Streamlit Secrets에 GEMINI_API_KEY를 등록해 주세요.")
         img_file = st.file_uploader("프로토 용지 또는 배팅 캡처 선택", type=["jpg", "jpeg", "png"])
         if img_file is not None and st.button("🔍 사진 읽어서 조합 추가", use_container_width=True, type="primary"):
             if not HAS_GENAI:
@@ -338,7 +496,7 @@ with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", ex
             elif not api_key:
                 st.error("GEMINI_API_KEY가 설정되지 않았습니다.")
             else:
-                with st.spinner("사진에서 회차·경기번호를 읽고 결과를 조회하는 중..."):
+                with st.spinner("사진을 읽고 실시간 스코어를 조회하는 중..."):
                     try:
                         extracted_text = extract_picks_from_image(img_file, api_key)
                         df_img = parse_text_picks(extracted_text)
@@ -361,7 +519,7 @@ with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", ex
         raw_input = st.text_area(
             "제미나이 [복사용 픽]을 붙여넣으세요",
             height=130,
-            placeholder="146 | 8339 | 2026-12-11 | UEL | 리가FC | 아탈란타 | 핸디캡 | 원정승 | 1.0 | 2.23",
+            placeholder="146 | 8339 | 2026-12-11 | UEL | 리가FC | 아탈란타 | 핸디캡 | 원정승 | 1.0 | 2.23 | RFS | Atalanta",
         )
         if st.button("✅ 텍스트 조합 추가", use_container_width=True, type="primary"):
             df_new = parse_text_picks(raw_input)
@@ -383,8 +541,8 @@ with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", ex
         if uploaded is not None and st.button("📥 엑셀 조합 추가", use_container_width=True):
             df_xl = pd.read_excel(uploaded)
             for col, default in [
-                ("회차", "-"), ("경기번호", "-"), ("홈점수", 0), ("원정점수", 0),
-                ("상태", "pre"), ("상세", "경기 예정"), ("결과", "예정")
+                ("회차", "-"), ("경기번호", "-"), ("영문홈팀", ""), ("영문원정팀", ""),
+                ("홈점수", 0), ("원정점수", 0), ("상태", "pre"), ("상세", "경기 예정"), ("결과", "예정")
             ]:
                 if col not in df_xl.columns:
                     df_xl[col] = default
@@ -402,8 +560,9 @@ if st.session_state.slips:
     b1, b2, b3 = st.columns([1.3, 1.1, 0.8])
     with b1:
         if st.button("🔄 전체 결과 갱신", use_container_width=True):
+            fetch_espn_scoreboard.clear()
             fetch_wisetoto_round.clear()
-            with st.spinner("와이즈토토 + 구글 검색으로 최신 결과 확인 중..."):
+            with st.spinner("실시간 스코어 및 결과 확인 중..."):
                 for s_idx, slip in enumerate(st.session_state.slips):
                     st.session_state.slips[s_idx]["df"] = update_slip_scores(slip["df"], api_key)
             st.rerun()
