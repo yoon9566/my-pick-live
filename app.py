@@ -67,13 +67,17 @@ FALLBACK_GROUPS = {
     "UCL": ["UEL", "UECL"],
     "UEL": ["UECL", "UCL"],
     "UECL": ["UEL", "UCL"],
-    "ETC": ["UEL", "UECL", "UCL", "EPL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1", "NBA"],
+    "ETC": ["NBA", "UEL", "UECL", "UCL", "EPL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1"],
     "EPL": ["UCL", "UEL", "UECL"],
     "LALIGA": ["UCL", "UEL", "UECL"],
     "SERIEA": ["UCL", "UEL", "UECL"],
     "BUNDESLIGA": ["UCL", "UEL", "UECL"],
     "LIGUE1": ["UCL", "UEL", "UECL"],
     "EREDIVISIE": ["UCL", "UEL", "UECL"],
+    "NBA": [],
+    "MLB": [],
+    "NHL": [],
+    "KLEAGUE": [],
 }
 
 
@@ -150,7 +154,7 @@ def match_espn_game(row, events):
         if is_team_match(h_key, ev_h) and is_team_match(a_key, ev_a):
             return ev
 
-    # 2차: 한 팀 영문명(예: 리가FC vs RFS)이 달라도 상대 팀이 같은 홈/원정 자리에 유일하게 있으면 매칭
+    # 2차: 한 팀 영문명이 달라도 상대 팀이 같은 홈/원정 자리에 유일하게 있으면 매칭
     partial = []
     for ev in events:
         ev_h = [normalize_name(n) for n in ev["home_names"]]
@@ -166,7 +170,7 @@ def match_espn_game(row, events):
 def find_espn_with_fallback(row):
     primary = str(row.get("리그", "ETC")).upper()
     date_str = str(row["날짜"])
-    candidates = ([primary] if primary in LEAGUE_ENDPOINTS else []) + FALLBACK_GROUPS.get(primary, ["UEL", "UECL", "UCL"])
+    candidates = ([primary] if primary in LEAGUE_ENDPOINTS else []) + FALLBACK_GROUPS.get(primary, [])
     seen = set()
     for lg in candidates:
         if lg in seen or lg not in LEAGUE_ENDPOINTS:
@@ -282,21 +286,26 @@ def parse_text_picks(raw_text: str):
 def extract_picks_from_image(image_file, api_key: str):
     client = genai.Client(api_key=api_key)
     img = Image.open(image_file)
-    prompt = """
-    이 프로토/스포츠토토 용지(또는 배팅 내역) 사진을 읽어서 각 경기를 아래 형식으로 한 줄씩 출력해 줘.
+    today_dt = datetime.now()
+    today_str = today_dt.strftime("%Y-%m-%d")
+    curr_year = today_dt.strftime("%Y")
+
+    prompt = f"""
+    오늘 날짜는 {today_str}입니다.
+    이 프로토/스포츠토토 용지(또는 라이브스코어 가상영수증) 사진을 읽어서 각 경기를 아래 형식으로 한 줄씩 출력해 줘.
     다른 설명이나 인사말은 절대 쓰지 말고, 오직 데이터 줄만 출력해.
     형식: 회차 | 경기번호 | 날짜(YYYY-MM-DD) | 리그코드 | 홈팀(한글) | 원정팀(한글) | 유형 | 선택 | 기준점 | 배당 | 영문홈팀 | 영문원정팀
 
     규칙:
-    - 회차: 용지에 적힌 회차 숫자만 (예: 146회차 -> 146). 없으면 -.
-    - 경기번호: 각 경기 앞의 숫자만 (예: H 8339 -> 8339, H *8358 -> 8358). 없으면 -.
-    - 날짜: 경기일자 또는 최종경기일자 (YYYY-MM-DD).
-    - 리그코드: EPL, LALIGA, SERIEA, BUNDESLIGA, LIGUE1, EREDIVISIE, UCL, UEL, UECL, KLEAGUE, NBA, MLB, NHL, KBO, KBL, WKBL, VLEAGUE, ETC 중 하나. (목/금 새벽 유럽 대항전은 주로 UEL 또는 UECL)
-    - 유형: 승무패, 핸디캡, 언오버 중 하나. (H가 붙거나 +/- 숫자가 있으면 핸디캡, U/O는 언오버)
+    - 회차: 용지에 적힌 회차 숫자만 (예: 147회차 -> 147). 없으면 -.
+    - 경기번호: 각 경기 앞의 숫자만 (예: 8298 -> 8298, U 8484 -> 8484, H 8499 -> 8499). 없으면 -.
+    - 날짜: 용지에 연도(YYYY)가 적혀 있으면 그 연도를 쓰고, '12/11 08:43'처럼 월/일만 적혀 있으면 반드시 올해 연도({curr_year}년)를 붙여서 '{curr_year}-12-11' 형식으로 출력해. 절대 과거 연도(2024, 2025)를 쓰지 마.
+    - 리그코드: EPL, LALIGA, SERIEA, BUNDESLIGA, LIGUE1, EREDIVISIE, UCL, UEL, UECL, KLEAGUE, NBA, MLB, NHL, KBO, KBL, WKBL, VLEAGUE, ETC 중 하나. (댈러스·포틀랜드·워싱턴·인디애나·피닉스·오클라호마 등 미국 농구팀이면 반드시 NBA)
+    - 유형: 승무패, 핸디캡, 언오버 중 하나. (H가 붙거나 +/- 숫자가 있으면 핸디캡, U가 붙거나 오버/언더가 있으면 언오버)
     - 선택: 승/패는 홈승/원정승/무, 언오버는 오버/언더로 변환.
-    - 기준점: 핸디캡이나 언오버 숫자(예: -1.0, 1.0, 2.5), 일반 승무패는 0.
-    - 배당: 소수점 배당률 (예: 2.23).
-    - 영문홈팀, 영문원정팀: ESPN에서 검색되는 표준 영문 팀명 (예: D자그레 -> Dinamo Zagreb, 리가FC -> RFS, 베식타시 -> Besiktas).
+    - 기준점: 핸디캡이나 언오버 숫자(예: +2.5 -> 2.5, -1.0 -> -1.0, 233.5 -> 233.5), 일반 승무패는 0.
+    - 배당: 소수점 배당률 (예: 1.73).
+    - 영문홈팀, 영문원정팀: ESPN에서 검색되는 표준 영문 팀명 (예: 댈러스 -> Dallas Mavericks, 포틀랜드 -> Portland Trail Blazers, 워싱턴 -> Washington Wizards, 인디애나 -> Indiana Pacers, 피닉스 -> Phoenix Suns, 오클라호마 -> Oklahoma City Thunder, D자그레 -> Dinamo Zagreb, 리가FC -> RFS, 베식타시 -> Besiktas).
     """
     response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=[prompt, img])
     return response.text
@@ -367,13 +376,13 @@ def fetch_scores_via_gemini_search(df: pd.DataFrame, target_indices: list, api_k
 
     prompt = (
         "아래 스포츠 경기들의 실제 경기 최종 스코어 또는 현재 진행 스코어를 구글 검색으로 찾아서 출력해 줘.\n"
-        "한국 시간(KST) 새벽 경기는 현지 날짜가 하루 전이므로 제시된 날짜 범위에서 검색해.\n"
+        "한국 시간(KST) 오전/새벽 경기는 현지 날짜가 하루 전이므로 제시된 날짜 범위에서 검색해.\n"
         "마크다운 표(|---|)나 인사말은 절대 쓰지 말고, 반드시 아래 형식으로만 한 줄씩 출력해.\n"
         "형식: 번호 | 홈점수 | 원정점수 | 상태 | 상세\n"
         "- 번호: 맨 앞 숫자 그대로\n"
         "- 홈점수, 원정점수: 정수 (시작 전이면 0)\n"
         "- 상태: pre(예정), in(진행중), post(종료), canceled(취소) 중 하나\n"
-        "- 상세: 종료, 후반 70분, 경기 예정 등 짧은 상태\n\n"
+        "- 상세: 종료, 4쿼터, 경기 예정 등 짧은 상태\n\n"
         + "\n".join(lines)
     )
 
@@ -426,7 +435,7 @@ def update_slip_scores(df: pd.DataFrame, api_key: str):
         if row["상태"] == "manual_post":
             continue
 
-        # 1단계: ESPN 실시간 API (해외 축구·농구·야구 등)
+        # 1단계: ESPN 실시간 API
         matched_espn, matched_lg = find_espn_with_fallback(row)
         if matched_espn:
             df.at[idx, "리그"] = matched_lg
@@ -453,7 +462,7 @@ def update_slip_scores(df: pd.DataFrame, api_key: str):
         else:
             unresolved.append(idx)
 
-    # 3단계: 위 두 곳에서 못 찾은 경기(국내 농구/배구/야구 등)는 Gemini 구글 검색으로 일괄 조회
+    # 3단계: 위 두 곳에서 못 찾은 경기는 Gemini 구글 검색으로 일괄 조회
     if unresolved and api_key:
         search_results = fetch_scores_via_gemini_search(df, unresolved, api_key)
         for idx, res in search_results.items():
@@ -519,7 +528,7 @@ with st.expander("➕ 새 조합 추가하기 (사진 / 텍스트 / 엑셀)", ex
         raw_input = st.text_area(
             "제미나이 [복사용 픽]을 붙여넣으세요",
             height=130,
-            placeholder="146 | 8339 | 2026-12-11 | UEL | 리가FC | 아탈란타 | 핸디캡 | 원정승 | 1.0 | 2.23 | RFS | Atalanta",
+            placeholder="147 | 8298 | 2026-12-11 | NBA | 댈러스 | 포틀랜드 | 승무패 | 홈승 | 0 | 1.73 | Dallas Mavericks | Portland Trail Blazers",
         )
         if st.button("✅ 텍스트 조합 추가", use_container_width=True, type="primary"):
             df_new = parse_text_picks(raw_input)
